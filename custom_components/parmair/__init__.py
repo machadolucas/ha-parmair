@@ -21,7 +21,7 @@ from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady, Home
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.storage import Store
 
-from . import modbus
+from . import co2_check, modbus
 from .capabilities import Capabilities
 from .const import (
     CARD_FILENAME,
@@ -249,6 +249,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ParmairConfigEntry) -> b
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
+    if capabilities.has_co2:
+        co2_check.async_start(hass, entry)
     return True
 
 

@@ -81,6 +81,8 @@ class ParmairSensorDescription(SensorEntityDescription):
     value_fn: Callable[[ParmairCoordinator], StateType | dt.date] | None = None
     # Raw values below zero (device convention for "inactive") read as 0.
     clamp_negative_to_zero: bool = False
+    # How far a noisy value must move before a new state is worth writing.
+    deadband: float | None = None
     # Maps a decoded int onto its ``strings.json`` enum state string.
     enum_map: dict[int, str] | None = None
     # Register keys that gate entity creation, when they differ from `key`
@@ -155,11 +157,14 @@ SENSOR_DESCRIPTIONS: tuple[ParmairSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
     ),
     # --- CO2 (offset-adjusted in ParmairSensor.native_value) ---
+    # It jitters by up to 8 ppm between two polls, so rounding would still write
+    # thousands of rows a day.
     ParmairSensorDescription(
         key="co2",
         device_class=SensorDeviceClass.CO2,
         native_unit_of_measurement=UnitOfRatio.PARTS_PER_MILLION,
         state_class=SensorStateClass.MEASUREMENT,
+        deadband=10,
     ),
     # --- Fan/HRU percentages ---
     ParmairSensorDescription(
@@ -376,13 +381,21 @@ class ParmairSensor(ParmairEntity, SensorEntity):
         super().__init__(coordinator, description.key)
         self.entity_description = description
         self._requires_register = description.requires_register
+        self._steady: float | int | None = None
+
+    def _without_noise(self, value: float | int | None) -> float | int | None:
+        """The value shown last, until the reading has left its deadband."""
+        band, shown = self.entity_description.deadband, self._steady
+        if band is None or value is None or shown is None or abs(value - shown) >= band:
+            self._steady = value
+        return self._steady
 
     @property
     def native_value(self) -> StateType | dt.date:
         if self.entity_description.value_fn is not None:
             return self.entity_description.value_fn(self.coordinator)
 
-        value = self.register_value
+        value = self._without_noise(self.register_value)
         if value is None:
             return None
         if self.entity_description.clamp_negative_to_zero and value < 0:
@@ -396,7 +409,7 @@ class ParmairSensor(ParmairEntity, SensorEntity):
 
 
 class ParmairCookingScoreSensor(ParmairCookingEntity, SensorEntity):
-    """Diagnostic view of the cooking detector's current fused score.
+    """Diagnostic view of the cooking detector: its fused score and live details.
 
     Dispatcher-driven like ``ParmairCookingDetectedBinarySensor``
     (binary_sensor.py); see :class:`~.entity.ParmairCookingEntity` for why it
@@ -406,6 +419,7 @@ class ParmairCookingScoreSensor(ParmairCookingEntity, SensorEntity):
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_suggested_display_precision = 2
+    _unrecorded_attributes = frozenset({"onset_score", "threshold", "sensors"})
 
     def __init__(self, coordinator: ParmairCoordinator) -> None:
         super().__init__(coordinator, "cooking_score")
@@ -413,6 +427,10 @@ class ParmairCookingScoreSensor(ParmairCookingEntity, SensorEntity):
     @property
     def native_value(self) -> float:
         return self.coordinator.cooking_score
+
+    @property
+    def extra_state_attributes(self) -> dict[str, object]:
+        return self.coordinator.cooking_details()
 
 
 async def async_setup_entry(

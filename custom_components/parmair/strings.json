@@ -60,6 +60,10 @@
       "title": "Parmair filter change due",
       "description": "The Parmair unit reports its filter needs changing (next change was due {next_change}). Replace the filter, then mark it changed on the unit or via the integration's button."
     },
+    "co2_flat": {
+      "title": "Parmair CO₂ sensor does not react",
+      "description": "The CO₂ value of the Parmair unit ({sensor}) has hardly moved in the last {days} days. A working sensor changes by a hundred ppm or more every day, even with few people home. The unit's own CO₂ boost can't work like this either.\n\nCheck the transmitter's power supply and its signal wire to the unit, then breathe on it: the value should climb within minutes. This notice clears within about a day. Then check the CO₂ calibration offset in the integration's options (now {offset} ppm), because it was set for the faulty signal."
+    },
     "active_alarm": {
       "title": "Parmair active alarm",
       "description": "The Parmair unit reports {count} active alarm(s). Check the unit's display for details and acknowledge once resolved."
@@ -67,6 +71,10 @@
     "connection_lost": {
       "title": "Parmair connection lost",
       "description": "Several consecutive poll cycles have failed to read the unit. Check that it is powered on and reachable over the network."
+    },
+    "values_missing": {
+      "title": "Parmair values missing",
+      "description": "The Parmair unit answers, but {count} of its values could not be read since {since}: {values}. They are unavailable until the unit answers again; everything else works. If this stays, restart the unit and check that no other Modbus client is connected to it."
     }
   },
   "entity": {

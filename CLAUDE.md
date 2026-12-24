@@ -74,9 +74,12 @@ via HACS from `machadolucas/ha-parmair`.
 | `registers.py` | pure | v1.87 register map, `build_read_plan()` block coalescing, `encode`/`decode` |
 | `capabilities.py` | pure | parse config registers 240–245 + probe sentinels → `Capabilities`; gates entities & read plan |
 | `summer_auto.py` | pure | dwell state machine for the summer-mode automation |
+| `write_hold.py` | pure | which reads to believe in the seconds after a write |
+| `flat_signal.py` | pure | whether a week of hourly CO₂ means still moves (with the measurements behind the threshold) |
+| `co2_check.py` | HA | daily: reads the CO₂ sensor's own statistics, raises/clears `co2_flat`. The recorder is optional |
 | `cooking_detect.py` | pure | online per-sensor baselines (EMA + EW abs-residual, one-sided z, slope-z) fused into a hysteretic cooking detection; confirmation also needs the fused *onset* score (rise within `ONSET_WINDOW_S`) so slow drift can't start one; baselines freeze while active. Regression fixtures: `tests/fixtures/kitchen_cooking_traces_2026_11.json.gz` (real recorded false starts + cooks) |
 | `modbus.py` | modbus_connection only | `ParmairModbusClient`: thin adapter over a *borrowed* `ModbusUnit` — owns warm-up, retries, spacing, per-request timeout and error translation, but no socket. `create_client(unit)` factory is what tests patch |
-| `coordinator.py` | HA | `ParmairCoordinator`: block reads, static-once reads, partial-failure tolerance, write + optimistic update + delayed verify-read, repairs, summer-auto evaluation |
+| `coordinator.py` | HA | `ParmairCoordinator`: block reads, static-once reads, partial-failure tolerance (2 min, then the values are unknown), write + optimistic update + delayed verify-read, repairs, summer-auto evaluation |
 | `config_flow.py` | HA | user → probe → confirm; options (scan interval, CO₂ offset, summer-auto source, re-detect). Borrows a temporary unit for both probe paths |
 | platforms | HA | thin description-driven entity files over `entity.ParmairEntity` |
 | `frontend/parmair-card.js` | JS | self-contained card + editor; registered from `__init__.py` (static path + Lovelace resource registry, best-effort). Renders in **shadow DOM** with the stylesheet injected once — a light-DOM `<style>` re-injected per render leaked rules to sibling cards and stalled dashboard paint (v0.2.1 fix); responsive stacking via ResizeObserver, NOT `@container` |
@@ -120,6 +123,19 @@ Rules:
   block read can't undo an optimistic write. A `control_state` write also
   optimistically patches `boost_active`/`fireplace_active`. Verify-reads batch
   every pending block (one read each) rather than the last key only.
+- **A read right after a write may be too early** (`write_hold.py`): the unit
+  answers with the old value for up to a bit over 1 s. Every read, poll or
+  verify, goes through `WriteHolds.settle`, which drops only values from *before*
+  the write and only for `HOLD_S`. Never compare with "not the written value":
+  automations set a manual speed seconds after a boost, and that has to show at
+  once. The fake unit in `tests/ha/conftest.py` has a `lag` for this.
+- An unknown register (`None`) neither raises nor clears a repair and never ends
+  a boost claim. `restore_control_state` returns home then, not away.
+- An entity class that overrides `async_added_to_hass` must also define
+  `async_entity_id_changed`, or a rename removes and re-adds the entity (and
+  Core drops that path in 2027.11). `tests/ha/test_rename.py` checks all of them.
+- Write states only for real changes: noisy values get a `deadband` in their
+  description, and `cooking_detected` ignores the score signal.
 - Repair issue ids are per entry (`coordinator.issue_id(base, entry_id)`; the
   base stays the translation key). `async_remove_entry` deletes them, the
   cooking `Store`, and — with the last entry — the Lovelace resource.
@@ -153,6 +169,7 @@ uv sync --locked
 uv run pytest -q                        # full suite
 uv run pytest tests/test_registers.py  # pure only, no HA needed
 uv run pytest --cov=custom_components/parmair --cov-fail-under=90
+node --test tests/test_card.mjs         # the card
 uv run ruff check . && uv run ruff format . && uv run mypy
 tools/test_core.sh 2026.11.0            # another release, or "latest"
 ```
@@ -195,7 +212,7 @@ pins (`pymodbus`, `modbus-connection[tmodbus]`, `tmodbus`): tests run with
 
 ## Releasing a version
 
-**Minimum Home Assistant: 2026.9** (the shared-Modbus helper landed there),
+**Minimum Home Assistant: 2026.11** (CI runs the tests on exactly that release),
 declared in `hacs.json`. Bumping it is a breaking change for HACS users on
 older cores — HACS withholds the update rather than breaking them.
 

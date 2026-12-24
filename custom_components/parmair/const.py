@@ -130,12 +130,18 @@ VERIFY_KEY: dict[str, str] = {
 ISSUE_FILTER_CHANGE_DUE = "filter_change_due"
 ISSUE_ACTIVE_ALARM = "active_alarm"
 ISSUE_CONNECTION_LOST = "connection_lost"
+ISSUE_VALUES_MISSING = "values_missing"
+ISSUE_CO2_FLAT = "co2_flat"
 
 # Number of consecutive fully-failed update cycles before the
 # connection_lost repair issue is raised. With the unreachable-link fast-fail
 # a failed cycle costs one block's retry budget (~32 s) plus the scan interval,
 # so 5 cycles is ~3.5 min at the default 10 s interval (see CLAUDE.md).
 CONNECTION_LOST_THRESHOLD = 5
+
+# A register block may fail a few cycles in a row: its last values stay. After this
+# long they no longer say anything about the unit and go unavailable.
+BLOCK_STALE_AFTER_S = 120
 
 # Card
 CARD_FILENAME = "parmair-card.js"

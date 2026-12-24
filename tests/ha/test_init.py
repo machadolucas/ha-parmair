@@ -15,6 +15,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.storage import Store
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.parmair import co2_check
 from custom_components.parmair.const import (
     CARD_FILENAME,
     CARD_URL_BASE,
@@ -272,3 +273,14 @@ async def test_remove_last_entry_removes_the_lovelace_resource(
     await hass.async_block_till_done()
     assert card_resources() == []
     assert hass.data.get(f"{DOMAIN}_card") is None  # a re-add registers it again
+
+
+async def test_without_a_recorder_the_co2_check_does_nothing(
+    hass: HomeAssistant, async_setup_integration, rexo120_bank: dict[int, int]
+) -> None:
+    entry, _fake_client = await async_setup_integration(rexo120_bank)
+    assert "recorder" not in hass.config.components
+
+    await co2_check.async_check(hass, entry)
+
+    assert not [issue for domain, issue in ir.async_get(hass).issues if domain == DOMAIN]

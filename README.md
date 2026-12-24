@@ -70,7 +70,7 @@ debugging):
 
 ## Installation
 
-**Requires Home Assistant 2026.9 or newer**, whose `modbus` integration
+**Requires Home Assistant 2026.11 or newer.** Its `modbus` integration
 provides the shared connection this integration borrows from. Nothing needs to
 be configured in it — no `modbus:` YAML, no separate setup.
 
@@ -107,6 +107,9 @@ before creating the entry.
 - **CO₂ offset** — calibration added to the raw CO₂ reading. Some CO₂
   transmitters report with a fixed bias; compare the panel reading with the
   `Carbon dioxide` sensor and set the difference here (can be negative).
+  First make sure the value moves at all: a transmitter without power or signal
+  also reports a constant number. A repair notice tells you when it has hardly
+  changed for a week.
 - **Summer auto temperature source** — the temperature entity that drives
   the summer-mode automation. Empty = the unit's own fresh-air sensor.
 - **Air-quality sensors for cooking detection** — external kitchen sensors
@@ -146,9 +149,10 @@ the first fumes — no thresholds to tune per season:
    can't trigger it by level alone. The baseline is frozen while cooking is
    detected so long cooks can't blend into it, and re-learned automatically
    after sensor reboots or outages.
-3. `binary_sensor.*_cooking_detected` turns on/off with the detection (its
-   attributes show per-sensor baselines and z-scores; the diagnostic
-   `Cooking score` sensor is graphable for tuning).
+3. `binary_sensor.*_cooking_detected` turns on/off with the detection. Its
+   attributes show what the detector saw at that moment. For tuning, use the
+   diagnostic `Cooking score` sensor: it can be graphed, and its attributes show
+   the live per-sensor baselines and z-scores.
 4. Optional: turn on the **Cooking boost automation** switch and the
    integration itself raises the unit's Boost preset while cooking and
    restores Home/Away afterwards. It never steals a boost it didn't start:
@@ -249,7 +253,7 @@ airflow on the right — stacking to a single column on narrow cards
   settings section stays reachable via the "…" button).
 
 It follows entity renames automatically (it resolves entities via the
-registry, not by id). Older configs using `show_temperatures`/`show_chips`
+registry copy the page already has, not by id). Older configs using `show_temperatures`/`show_chips`
 still work as aliases for `show_airflow`/`show_metrics`.
 
 ## Migrating from the built-in `modbus:` integration
@@ -284,11 +288,17 @@ internally — the integration handles the offset (matches the panel).
   re-establishes the link automatically on the next poll (it deliberately does
   *not* reload itself when a connection drops, which would churn every entity).
   A *connection lost* repair issue appears after 5 fully failed cycles, which is
-  **roughly 15-20 minutes**, not seconds: while the unit is unreachable each
-  cycle spends its retries and timeouts before giving up, so it takes far longer
-  than the scan interval. Entities go unavailable well before the repair does.
+  **a few minutes**, not seconds: while the unit is unreachable each cycle
+  spends its retries and timeouts before giving up, so it takes far longer than
+  the scan interval. Entities go unavailable well before the repair does.
   Recovery is automatic once the unit answers again, and the repair clears
   itself. Check the network path and other Modbus clients.
+- **Some entities unavailable, the rest fine** — one block of registers has not
+  answered for two minutes. The *values missing* repair names them. Shorter
+  gaps keep the last value.
+- **A switch shows the new state for a few seconds and then goes back** — the
+  unit did not accept the change. A value read right after a write can still be
+  the old one, so the integration trusts it only after 6 seconds.
 - **CO₂ looks ~500 ppm too high/low** — set the CO₂ offset option (see
   above).
 - Download **diagnostics** from the device page and attach it to bug

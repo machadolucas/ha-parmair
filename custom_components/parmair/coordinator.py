@@ -7,7 +7,8 @@ planned in :meth:`ParmairCoordinator.async_setup` (``registers.build_read_plan``
 gated by the unit's detected :class:`~.capabilities.Capabilities`), decodes
 them, and merges in the one-shot static-register snapshot. A block read is
 allowed to fail on its own — the previous cycle's values for its keys are kept
-— and only a fully-failed cycle (every block failed) raises ``UpdateFailed``;
+for ``const.BLOCK_STALE_AFTER_S``, then they are unknown and a repair says so —
+and only a fully-failed cycle (every block failed) raises ``UpdateFailed``;
 this matches the controller's own flakiness (see ``modbus.py``) without
 flapping every entity to unavailable over one bad block. The exception is a
 block that fails because the link could not even be warmed up
@@ -17,11 +18,12 @@ the cycle is marked failed without spending a full retry budget on each block.
 Writes are optimistic (the target value is pushed immediately via
 ``async_set_updated_data``) and followed by a delayed read-back of the block
 that reflects the write's effect (``const.VERIFY_KEY``), since some settings
-only take effect a moment after being written. Write sequences are atomic
-against each other (``_write_lock``; polls don't take it), and a sequence
-counter stamps every key a write or verify-read sets, so a poll block that was
-read *before* that landed cannot overwrite the fresher value at the end of the
-cycle.
+only take effect a moment after being written. A read that still shows the value
+from before the write came too early: it isn't published, and the block is read
+again (:mod:`write_hold`). Write sequences are atomic against each other
+(``_write_lock``; polls don't take it), and a sequence counter stamps every key
+a write or verify-read sets, so a poll block that was read *before* that landed
+cannot overwrite the fresher value at the end of the cycle.
 
 Also owns the summer-mode auto-toggle (:mod:`summer_auto`): the coordinator
 holds the enable flag and thresholds (mutable — the summer-auto switch/number entities
@@ -34,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import time
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
@@ -63,6 +66,7 @@ from homeassistant.util.unit_conversion import TemperatureConverter
 
 from .capabilities import Capabilities
 from .const import (
+    BLOCK_STALE_AFTER_S,
     CONF_COOKING_SENSORS,
     CONF_SCAN_INTERVAL,
     CONF_SUMMER_AUTO_SOURCE,
@@ -86,8 +90,10 @@ from .const import (
     DEFAULT_SUMMER_AUTO_ON_TEMP_C,
     DOMAIN,
     ISSUE_ACTIVE_ALARM,
+    ISSUE_CO2_FLAT,
     ISSUE_CONNECTION_LOST,
     ISSUE_FILTER_CHANGE_DUE,
+    ISSUE_VALUES_MISSING,
     MANUFACTURER,
     POWER_STATE_ON,
     POWER_STATE_TURNING_ON,
@@ -106,13 +112,15 @@ from .cooking_detect import (
 from .modbus import ParmairConnectionError, ParmairModbusClient
 from .registers import ReadBlock, RegisterMap, build_read_plan, decode, encode
 from .summer_auto import SummerAutoLogic, SummerAutoParams
+from .write_hold import WriteHolds
 
 _LOGGER = logging.getLogger(__name__)
 
 ParmairData = dict[str, float | int | None]
 
-# Verify-read delay after a write: long enough for the controller to have
-# applied the change and for the reflected register(s) to settle.
+# Verify-read delay after a write: usually long enough for the controller to have
+# applied the change. When it wasn't, write_hold keeps the old value off the
+# entities and the block is read once more.
 VERIFY_DELAY = 1.0
 
 # power_state values that count as "unit running" for the cooking auto-boost
@@ -135,12 +143,24 @@ _CONTROL_STATE_DERIVED: dict[int, dict[str, int]] = {
     CONTROL_STATE_FIREPLACE: {"boost_active": 0, "fireplace_active": 1},
 }
 
-_ISSUE_BASES = (ISSUE_FILTER_CHANGE_DUE, ISSUE_ACTIVE_ALARM, ISSUE_CONNECTION_LOST)
+_ISSUE_BASES = (
+    ISSUE_FILTER_CHANGE_DUE,
+    ISSUE_ACTIVE_ALARM,
+    ISSUE_CONNECTION_LOST,
+    ISSUE_VALUES_MISSING,
+    ISSUE_CO2_FLAT,
+)
+# How many register names the values-missing notice spells out.
+_NAMED_VALUES = 6
 
 
 def restore_control_state(data: ParmairData) -> int:
-    """The control-state value that returns the unit to its prior home/away mode."""
-    return CONTROL_STATE_HOME if data.get("home_state") == 1 else CONTROL_STATE_AWAY
+    """The control-state value that returns the unit to its prior home/away mode.
+
+    Home when the unit's home/away state is unknown: a wrong "away" would cut the
+    ventilation of an occupied house.
+    """
+    return CONTROL_STATE_AWAY if data.get("home_state") == 0 else CONTROL_STATE_HOME
 
 
 def issue_id(base: str, entry_id: str) -> str:
@@ -189,6 +209,8 @@ class ParmairCoordinator(DataUpdateCoordinator[ParmairData]):
 
         # Health/observability, surfaced in diagnostics.
         self.block_failures = 0
+        # When each block that currently fails last stopped answering, by address.
+        self._failing_since: dict[int, datetime] = {}
         self.consecutive_full_failures = 0
         self.last_successful_update: datetime | None = None
 
@@ -202,6 +224,8 @@ class ParmairCoordinator(DataUpdateCoordinator[ParmairData]):
         # stamped after its block's read began (see _async_update_data).
         self._seq = 0
         self._key_seq: dict[str, int] = {}
+        # A read that begins *after* a write can still be too early for it.
+        self._holds = WriteHolds()
         # Makes a multi-register write sequence atomic against another one
         # (e.g. a cooking restore landing between a user's speed_control and
         # control_state writes). Polls don't take it.
@@ -278,6 +302,15 @@ class ParmairCoordinator(DataUpdateCoordinator[ParmairData]):
         """The detector's most recent fused score (0.0 when the detector is off)."""
         return self.cooking_detector.score if self.cooking_detector is not None else 0.0
 
+    def cooking_details(self) -> dict[str, object]:
+        """What the detector currently works with, for the entities' attributes."""
+        params, detector = self.cooking_params, self.cooking_detector
+        return {
+            "onset_score": round(detector.onset_score, 2) if detector is not None else 0.0,
+            "threshold": round(5.0 / params.sensitivity, 2) if params.sensitivity else 0.0,
+            "sensors": detector.diagnostics(dt_util.utcnow()) if detector is not None else {},
+        }
+
     @property
     def cooking_configured(self) -> bool:
         """Whether the options list any cooking source sensors."""
@@ -353,7 +386,7 @@ class ParmairCoordinator(DataUpdateCoordinator[ParmairData]):
                 failed_blocks += 1
                 self._fail_block(block, data, failed_keys)
                 continue
-            started = self._seq
+            started, began = self._seq, time.monotonic()
             try:
                 raw = await self.client.read_block(block.address, block.count)
             except ParmairConnectionError as err:
@@ -364,7 +397,8 @@ class ParmairCoordinator(DataUpdateCoordinator[ParmairData]):
                     unreachable = True
                     _LOGGER.debug("Parmair unit unreachable; skipping the rest of this cycle")
                 continue
-            decoded = self._decode_block(block, raw)
+            self._failing_since.pop(block.address, None)
+            decoded, _again = self._holds.settle(self._decode_block(block, raw), began)
             data.update(decoded)
             for key in decoded:
                 read_at[key] = started
@@ -387,11 +421,27 @@ class ParmairCoordinator(DataUpdateCoordinator[ParmairData]):
         return data
 
     def _fail_block(self, block: ReadBlock, data: ParmairData, failed_keys: set[str]) -> None:
-        """Account one failed block: keep what we had (None on a first-cycle failure)."""
+        """Account one failed block: keep what we had (None on a first-cycle failure).
+
+        Not forever: a value nobody could read for minutes would look like a
+        reading that happens not to change, and rules would act on it.
+        """
         self.block_failures += 1
+        self._failing_since.setdefault(block.address, dt_util.utcnow())
+        stale = self._is_stale(block)
         for key in block.keys:
-            data.setdefault(key, None)
+            if stale:
+                data[key] = None
+            else:
+                data.setdefault(key, None)
         failed_keys.update(block.keys)
+
+    def _is_stale(self, block: ReadBlock) -> bool:
+        """Whether ``block`` has failed for so long that its last values mean nothing."""
+        since = self._failing_since.get(block.address)
+        return since is not None and dt_util.utcnow() - since >= timedelta(
+            seconds=BLOCK_STALE_AFTER_S
+        )
 
     def _keep_fresher_values(
         self, data: ParmairData, read_at: dict[str, int], poll_started: int
@@ -412,7 +462,10 @@ class ParmairCoordinator(DataUpdateCoordinator[ParmairData]):
     # ── Repairs ──────────────────────────────────────────────────────────
 
     def _update_repairs(self, data: ParmairData) -> None:
-        """Raise/clear the three coordinator-owned repair issues."""
+        """Raise/clear the repair issues that follow from a poll cycle.
+
+        An unknown value (its block isn't answering) neither raises nor clears.
+        """
         entry_id = self.config_entry.entry_id
         if data.get("filter_state") == 0 or data.get("alarm_state") == 2:
             ir.async_create_issue(
@@ -424,7 +477,7 @@ class ParmairCoordinator(DataUpdateCoordinator[ParmairData]):
                 translation_key="filter_change_due",
                 translation_placeholders={"next_change": self._next_filter_change(data)},
             )
-        else:
+        elif data.get("filter_state") is not None:
             ir.async_delete_issue(self.hass, DOMAIN, issue_id(ISSUE_FILTER_CHANGE_DUE, entry_id))
 
         if data.get("summary_alarm") == 1:
@@ -438,7 +491,7 @@ class ParmairCoordinator(DataUpdateCoordinator[ParmairData]):
                 translation_key="active_alarm",
                 translation_placeholders={"count": str(count) if count is not None else "?"},
             )
-        else:
+        elif data.get("summary_alarm") is not None:
             ir.async_delete_issue(self.hass, DOMAIN, issue_id(ISSUE_ACTIVE_ALARM, entry_id))
 
         if self.consecutive_full_failures >= CONNECTION_LOST_THRESHOLD:
@@ -452,6 +505,30 @@ class ParmairCoordinator(DataUpdateCoordinator[ParmairData]):
             )
         else:
             ir.async_delete_issue(self.hass, DOMAIN, issue_id(ISSUE_CONNECTION_LOST, entry_id))
+
+        stale = [block for block in self._read_plan if self._is_stale(block)]
+        # With every block failing the whole unit is gone, which is the issue above.
+        if stale and len(stale) < len(self._read_plan):
+            names = [key.replace("_", " ") for block in stale for key in block.keys]
+            listed = ", ".join(names[:_NAMED_VALUES])
+            if len(names) > _NAMED_VALUES:
+                listed += ", …"
+            since = min(self._failing_since[block.address] for block in stale)
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                issue_id(ISSUE_VALUES_MISSING, entry_id),
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key=ISSUE_VALUES_MISSING,
+                translation_placeholders={
+                    "count": str(len(names)),
+                    "values": listed,
+                    "since": dt_util.as_local(since).strftime("%Y-%m-%d %H:%M"),
+                },
+            )
+        else:
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id(ISSUE_VALUES_MISSING, entry_id))
 
     @staticmethod
     def _next_filter_change(data: ParmairData) -> str:
@@ -681,7 +758,7 @@ class ParmairCoordinator(DataUpdateCoordinator[ParmairData]):
         # Dispatcher-only: cooking entities never ride async_set_updated_data
         # (that would fake a register poll every ~2 s). Nudge on every edge and
         # on a meaningful score move.
-        score_moved = abs(result.score - self._cooking_last_sent_score) >= 0.05
+        score_moved = abs(result.score - self._cooking_last_sent_score) >= 0.1
         if result.transition is not None or score_moved:
             self._cooking_last_sent_score = result.score
             async_dispatcher_send(
@@ -803,9 +880,10 @@ class ParmairCoordinator(DataUpdateCoordinator[ParmairData]):
         """
         if not self._cooking_boost_owner:
             return
-        if data.get("boost_active"):
+        active = data.get("boost_active")
+        if active:
             self._cooking_boost_confirmed = True
-        elif self._cooking_boost_confirmed:
+        elif active is not None and self._cooking_boost_confirmed:
             self._drop_cooking_boost()
 
     async def _async_cooking_save(self, _now: datetime) -> None:
@@ -862,6 +940,9 @@ class ParmairCoordinator(DataUpdateCoordinator[ParmairData]):
         if key == "control_state" and written is not None:
             derived = _CONTROL_STATE_DERIVED.get(int(written), {})
             values.update({k: v for k, v in derived.items() if self._find_block(k) is not None})
+        shown, now = self.data or {}, time.monotonic()
+        for name, new in values.items():
+            self._holds.written(name, new, shown.get(name), now)
         self._async_apply_fresh(values)
 
     @callback
@@ -895,20 +976,33 @@ class ParmairCoordinator(DataUpdateCoordinator[ParmairData]):
         self._verify_cancel = async_call_later(self.hass, VERIFY_DELAY, self._async_verify)
 
     async def _async_verify(self, _now: datetime) -> None:
-        """Re-read every block queued since the last verify, each once."""
+        """Re-read every block queued since the last verify, each once.
+
+        A block that was read too early is queued again for when the unit is sure
+        to have applied the write.
+        """
         self._verify_cancel = None
         blocks = list(self._pending_verify.values())
         self._pending_verify.clear()
+        ask_again: float | None = None
         for block in blocks:
             if self._shutting_down:
                 return
-            started = self._seq
+            started, began = self._seq, time.monotonic()
             try:
                 raw = await self.client.read_block(block.address, block.count)
             except ParmairConnectionError as err:
                 _LOGGER.debug("Parmair verify read of block %s failed: %s", block.address, err)
                 continue
-            self._async_apply_fresh(self._decode_block(block, raw), read_started=started)
+            values, again = self._holds.settle(self._decode_block(block, raw), began)
+            self._async_apply_fresh(values, read_started=started)
+            if again is not None:
+                self._pending_verify[block.address] = block
+                ask_again = again if ask_again is None else max(ask_again, again)
+        # A write that landed meanwhile armed its own timer, which reads these too.
+        if ask_again is not None and self._verify_cancel is None and not self._shutting_down:
+            delay = max(0.0, ask_again - time.monotonic()) + 0.1
+            self._verify_cancel = async_call_later(self.hass, delay, self._async_verify)
 
     async def async_shutdown(self) -> None:
         """Refuse new work, cancel pending timers, base shutdown, flush baselines."""

@@ -4,14 +4,12 @@
  *
  * Rather than requiring the user to hand-pick a dozen entity_ids, the card
  * discovers everything it needs from the *device*: point it at a Parmair
- * device (or let it auto-pick the first one) and it walks the entity
- * registry for entities that belong to that device, keying each one by the
- * suffix of its `unique_id` after the config-entry-id prefix (hex or ULID)
- * (`<entry_id>_<key>`, e.g. `abc...def_fresh_air_temperature` ->
- * `fresh_air_temperature`). That key is exactly the translation_key/register
- * key the integration uses (see custom_components/parmair/entity.py), so it
- * is stable across the user renaming entity_ids — only survives a device
- * merge/replace, which is rare and always deliberate.
+ * device (or let it auto-pick the first one) and it looks up the entities of
+ * that device by their translation_key, which is the register key the
+ * integration uses (see custom_components/parmair/entity.py) and stays the same
+ * when the user renames an entity_id. Both come from the short registry copies
+ * every page already has (`hass.entities`, `hass.devices`). The full lists are
+ * several megabytes in a large installation, so the card never asks for them.
  *
  * Keys the card knows about (all optional — anything missing degrades
  * gracefully, so a unit whose Capabilities detection didn't find e.g. a CO2
@@ -66,12 +64,6 @@ function fmtTemp(v) {
   if (v == null || v === "") return "–";
   const n = Number(v);
   return Number.isNaN(n) ? "–" : `${n.toFixed(1)}°`;
-}
-
-// unique_ids are `${config_entry_id}_${key}` where the entry id is a 32-hex
-// string or a 26-char ULID — strip that prefix to recover the per-entity key.
-function keyFromUniqueId(uniqueId) {
-  return String(uniqueId || "").replace(/^[0-9A-Za-z]{26,32}_/, "");
 }
 
 function define(name, cls) {
@@ -309,13 +301,6 @@ const KEYS_RENDERED = [
 // a rebuild.
 const ATTRS_RENDERED = ["temperature", "min", "max", "step", "min_temp", "max_temp", "target_temp_step"];
 
-// Discovery retry: 2 s, 4 s, 8 s … capped at a minute, forever — a transient
-// WS failure at dashboard load shouldn't leave the card empty until reload.
-const DISCOVERY_RETRY_BASE_MS = 2000;
-const DISCOVERY_RETRY_MAX_MS = 60000;
-// Registry updates arrive in bursts (an integration reload touches every
-// entity); coalesce them into one re-discovery.
-const REDISCOVER_DEBOUNCE_MS = 1000;
 // How long a failed-action message stays visible.
 const ERROR_VISIBLE_MS = 6000;
 
@@ -329,25 +314,15 @@ class ParmairCard extends HTMLElement {
     this._flowDur = 0;
     this._flowRunning = false;
     this._flowNext = null;
-    // key -> entity_id, built once the registries load; null means "not
-    // resolved yet", {} means "resolved, nothing found". Survives setConfig
-    // calls that keep the same device_id (the editor calls setConfig on every
-    // keystroke — refetching both full registries each time was wasteful).
+    // key -> entity_id; null until the page has its registry copies. An empty map
+    // means "looked, found nothing".
     this._entities = null;
     this._deviceStatus = null; // null | "ok" | "missing" (configured id) | "none"
     this._mapSig = null;
     this._mapVersion = 0;
-    this._discoveryGen = 0;
-    this._discoverInFlight = false;
-    this._rediscoverQueued = false;
-    this._discoverFailures = 0;
-    this._retryTimer = null;
-    this._rediscoverTimer = null;
-    this._seenRegistry = undefined;
+    // What the map was built from.
+    this._seenEntities = undefined;
     this._seenDevices = undefined;
-    this._registrySeen = false;
-    this._needsRediscover = false;
-    this._missingCheckedVersion = -1;
     this._errorMsg = null;
     this._errorTimer = null;
     this._lastSig = null;
@@ -385,66 +360,21 @@ class ParmairCard extends HTMLElement {
       ...cfg,
     };
     this._configSig = JSON.stringify(this._config);
-    // Only a different device invalidates the entity map; any in-flight or
-    // scheduled discovery for the old device is superseded via the generation.
     if ((this._config.device_id || null) !== prevDevice) {
-      this._discoveryGen += 1;
-      this._entities = null;
-      this._deviceStatus = null;
-      this._mapSig = null;
-      this._mapVersion += 1;
-      this._discoverFailures = 0;
-      clearTimeout(this._retryTimer);
-      this._retryTimer = null;
-      clearTimeout(this._rediscoverTimer);
-      this._rediscoverTimer = null;
+      this._seenEntities = undefined;
       // A "Turn off?" armed for the old device must not let one tap power
       // off the new one unconfirmed.
       clearTimeout(this._pwrRevertTimer);
       this._pwrRevertTimer = null;
       this._pwrConfirmUntil = null;
     }
-    this._maybeDiscover();
+    this._discover();
     this._render();
   }
 
   set hass(hass) {
     this._hass = hass;
-    if (this._entities !== null) {
-      // The frontend replaces `hass.entities` / `hass.devices` (the display
-      // registries) with new objects on every registry update and keeps the
-      // references otherwise, so identity is a free "registry changed" signal
-      // — covers entities being enabled/disabled, added or re-parented, and a
-      // missing configured device coming back.
-      if (hass.entities !== this._seenRegistry || hass.devices !== this._seenDevices) {
-        if (this._registrySeen) this._scheduleRediscover();
-        this._registrySeen = true;
-        this._seenRegistry = hass.entities;
-        this._seenDevices = hass.devices;
-      }
-      // Belt and braces for a frontend without `hass.entities`: a mapped
-      // entity vanishing from the state machine means the map is stale. Once
-      // per map version, so an entity that simply has no state yet can't
-      // cause a discovery loop.
-      if (this._missingCheckedVersion !== this._mapVersion) {
-        const ids = Object.values(this._entities);
-        if (ids.length && ids.some((id) => !hass.states[id])) {
-          this._missingCheckedVersion = this._mapVersion;
-          this._scheduleRediscover();
-        }
-      }
-    } else {
-      // A registry change while the first discovery is in flight may not be
-      // in its response; run once more after it lands.
-      if (this._discoverInFlight && this._registrySeen &&
-          (hass.entities !== this._seenRegistry || hass.devices !== this._seenDevices)) {
-        this._rediscoverQueued = true;
-      }
-      this._registrySeen = true;
-      this._seenRegistry = hass.entities;
-      this._seenDevices = hass.devices;
-    }
-    this._maybeDiscover();
+    this._discover();
     this._render();
   }
 
@@ -470,110 +400,40 @@ class ParmairCard extends HTMLElement {
 
   // ---- entity discovery -------------------------------------------------
 
-  // Starts the first discovery as soon as both hass and config exist; later
-  // runs are driven by device_id changes, registry changes and retries.
-  _maybeDiscover() {
+  // The page replaces its registry copies as a whole on every change and keeps
+  // the same objects otherwise, so comparing them tells when to look again.
+  // They hold no disabled entities.
+  _discover() {
     if (!this._hass || !this._config) return;
-    if (this._entities !== null || this._discoverInFlight || this._retryTimer) return;
-    this._discoverEntities();
-  }
-
-  _scheduleRediscover() {
-    // Detached (card removed or its view hidden): don't keep a timer — and
-    // with it the card — alive; connectedCallback resumes discovery.
-    if (this._detached) {
-      this._needsRediscover = true;
-      return;
-    }
-    clearTimeout(this._rediscoverTimer);
-    this._rediscoverTimer = setTimeout(() => {
-      this._rediscoverTimer = null;
-      this._discoverEntities();
-    }, REDISCOVER_DEBOUNCE_MS);
-  }
-
-  _scheduleRetry() {
-    if (this._detached) {
-      this._needsRediscover = true;
-      return;
-    }
-    clearTimeout(this._retryTimer);
-    const delay = Math.min(
-      DISCOVERY_RETRY_MAX_MS,
-      DISCOVERY_RETRY_BASE_MS * 2 ** Math.max(0, this._discoverFailures - 1),
-    );
-    this._retryTimer = setTimeout(() => {
-      this._retryTimer = null;
-      this._discoverEntities();
-    }, delay);
-  }
-
-  async _discoverEntities() {
-    if (!this._hass || !this._config) return;
-    if (this._discoverInFlight) {
-      this._rediscoverQueued = true;
-      return;
-    }
-    const gen = this._discoveryGen;
+    const { entities, devices } = this._hass;
+    if (!entities || !devices) return;
+    if (entities === this._seenEntities && devices === this._seenDevices) return;
+    this._seenEntities = entities;
+    this._seenDevices = devices;
     const wanted = this._config.device_id || null;
-    this._discoverInFlight = true;
-    try {
-      const [entities, devices] = await Promise.all([
-        this._hass.callWS({ type: "config/entity_registry/list" }),
-        this._hass.callWS({ type: "config/device_registry/list" }),
-      ]);
-      if (gen !== this._discoveryGen) return; // superseded by a device_id change
-      let device = null;
-      let status;
-      if (wanted) {
-        // An explicitly configured device that's gone must NOT fall back to
-        // "the first Parmair device": on a multi-unit install the controls
-        // would silently drive the wrong unit.
-        device = devices.find((d) => d.id === wanted) || null;
-        status = device ? "ok" : "missing";
-      } else {
-        device =
-          devices.find(
-            (d) => Array.isArray(d.identifiers) && d.identifiers.some((ident) => ident[0] === "parmair"),
-          ) || null;
-        status = device ? "ok" : "none";
-      }
-      const map = {};
-      if (device) {
-        entities
-          // Disabled entities have no state; mapping one would render a
-          // control that can only ever show "–".
-          .filter((e) => e.device_id === device.id && e.unique_id && !e.disabled_by)
-          .forEach((e) => {
-            map[keyFromUniqueId(e.unique_id)] = e.entity_id;
-          });
-      }
-      this._discoverFailures = 0;
-      clearTimeout(this._retryTimer);
-      this._retryTimer = null;
-      const sig = `${status}|${JSON.stringify(map)}`;
-      if (sig !== this._mapSig || this._entities === null) {
-        this._mapSig = sig;
-        this._mapVersion += 1;
-        this._entities = map;
-        this._deviceStatus = status;
-      }
-    } catch (err) {
-      if (gen !== this._discoveryGen) return;
-      // Transient failure (WS hiccup at dashboard load) or an older HA
-      // without these commands: keep any map we already have and retry with
-      // backoff instead of caching the failure for the card's lifetime.
-      this._discoverFailures += 1;
-      this._scheduleRetry();
-    } finally {
-      this._discoverInFlight = false;
-      if (gen !== this._discoveryGen || this._rediscoverQueued) {
-        this._rediscoverQueued = false;
-        if (this._detached) this._needsRediscover = true;
-        else this._discoverEntities();
+    // A configured device that's gone must NOT fall back to "the first Parmair
+    // device": on a multi-unit install the controls would silently drive the
+    // wrong unit.
+    const device = wanted
+      ? devices[wanted]
+      : Object.values(devices).find(
+        (d) => Array.isArray(d.identifiers) && d.identifiers.some((ident) => ident[0] === "parmair"),
+      );
+    const map = {};
+    if (device) {
+      for (const e of Object.values(entities)) {
+        if (e.device_id === device.id && e.platform === "parmair" && e.translation_key) {
+          map[e.translation_key] = e.entity_id;
+        }
       }
     }
-    this._render();
+    const status = device ? "ok" : wanted ? "missing" : "none";
+    const sig = `${status}|${JSON.stringify(map)}`;
+    if (sig === this._mapSig) return;
+    this._mapSig = sig;
+    this._mapVersion += 1;
+    this._entities = map;
+    this._deviceStatus = status;
   }
 
   // ---- entity/state helpers ----------------------------------------------
@@ -1011,11 +871,7 @@ class ParmairCard extends HTMLElement {
     const cfg = this._config;
     const sections = [this._headerHtml()];
     if (this._entities === null) {
-      sections.push(
-        this._discoverFailures > 0
-          ? `<div class="hint">Couldn't load the Parmair entities — retrying…</div>`
-          : `<div class="hint">Loading Parmair entities…</div>`,
-      );
+      sections.push(`<div class="hint">Loading Parmair entities…</div>`);
       return `<div class="card-wrap">${sections.join("")}</div>`;
     }
     if (this._deviceStatus === "missing") {
@@ -1059,7 +915,6 @@ class ParmairCard extends HTMLElement {
       this._configSig,
       this._mapVersion,
       this._entities === null ? "pending" : this._deviceStatus,
-      this._discoverFailures > 0 ? "failing" : "",
     ];
     if (this._entities) {
       for (const key of KEYS_RENDERED) {
@@ -1141,9 +996,6 @@ class ParmairCard extends HTMLElement {
   }
 
   disconnectedCallback() {
-    // Read by the discovery schedulers: a request still in flight must not
-    // arm a new timer once it settles.
-    this._detached = true;
     clearTimeout(this._pwrRevertTimer);
     this._pwrRevertTimer = null;
     // Clear the pending "Turn off?" too: its timer (the only thing that would
@@ -1153,24 +1005,11 @@ class ParmairCard extends HTMLElement {
     clearTimeout(this._errorTimer);
     this._errorTimer = null;
     this._errorMsg = null;
-    // Pending discovery timers would otherwise keep firing for a card that
-    // was removed for good; remember them and pick up again on reattach.
-    if (this._rediscoverTimer || this._retryTimer) this._needsRediscover = true;
-    clearTimeout(this._rediscoverTimer);
-    this._rediscoverTimer = null;
-    clearTimeout(this._retryTimer);
-    this._retryTimer = null;
     if (this._resizeObserver) this._resizeObserver.disconnect();
   }
 
   connectedCallback() {
-    this._detached = false;
     if (this._resizeObserver && this._card) this._resizeObserver.observe(this._card);
-    if (this._needsRediscover) {
-      this._needsRediscover = false;
-      if (this._entities === null) this._maybeDiscover();
-      else this._scheduleRediscover();
-    }
     if (this._card) {
       // Re-attaching restarts CSS animations and the DOM may show a state
       // cleared above; force one full rewrite.

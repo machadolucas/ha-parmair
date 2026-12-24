@@ -7,7 +7,7 @@ than a register of their own (``boost``, ``fireplace`` — the unit has no
 independent boost/fireplace bit, only the shared control-state register), and
 the ``summer_auto`` switch, which is pure local state (the coordinator's
 dwell-gated auto-toggle logic in :mod:`summer_auto` reads it every poll tick)
-restored across restarts via ``RestoreEntity``.
+restored across restarts.
 """
 
 from __future__ import annotations
@@ -19,7 +19,6 @@ from homeassistant.components.switch import SwitchEntity, SwitchEntityDescriptio
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import (
     CONTROL_STATE_BOOST,
@@ -32,7 +31,7 @@ from .coordinator import (
     ParmairData,
     restore_control_state,
 )
-from .entity import ParmairEntity
+from .entity import ParmairEntity, ParmairLocalEntity
 from .registers import REGISTER_MAPS
 
 
@@ -230,11 +229,10 @@ class ParmairSwitch(ParmairEntity, SwitchEntity):
         )
 
 
-class ParmairSummerAutoSwitch(ParmairEntity, RestoreEntity, SwitchEntity):
+class ParmairSummerAutoSwitch(ParmairLocalEntity, SwitchEntity):
     """Local enable flag for the coordinator's dwell-gated summer-mode auto-toggle."""
 
     _attr_entity_category = EntityCategory.CONFIG
-    _requires_register = False
 
     def __init__(self, coordinator: ParmairCoordinator) -> None:
         super().__init__(coordinator, "summer_auto")
@@ -251,14 +249,13 @@ class ParmairSummerAutoSwitch(ParmairEntity, RestoreEntity, SwitchEntity):
         self.coordinator.summer_auto_enabled = False
         self.async_write_ha_state()
 
-    async def async_added_to_hass(self) -> None:
-        await super().async_added_to_hass()
+    async def _async_restore(self) -> None:
         last_state = await self.async_get_last_state()
         if last_state is not None:
             self.coordinator.summer_auto_enabled = last_state.state == "on"
 
 
-class ParmairCookingAutoBoostSwitch(ParmairEntity, RestoreEntity, SwitchEntity):
+class ParmairCookingAutoBoostSwitch(ParmairLocalEntity, SwitchEntity):
     """Local enable flag for the coordinator's cooking-triggered auto-boost.
 
     Mirrors :class:`ParmairSummerAutoSwitch`: pure local state (the coordinator
@@ -268,7 +265,6 @@ class ParmairCookingAutoBoostSwitch(ParmairEntity, RestoreEntity, SwitchEntity):
 
     _attr_entity_category = EntityCategory.CONFIG
     _attr_icon = "mdi:fan-plus"
-    _requires_register = False
 
     def __init__(self, coordinator: ParmairCoordinator) -> None:
         super().__init__(coordinator, "cooking_auto_boost")
@@ -285,8 +281,7 @@ class ParmairCookingAutoBoostSwitch(ParmairEntity, RestoreEntity, SwitchEntity):
         self.coordinator.cooking_auto_boost_enabled = False
         self.async_write_ha_state()
 
-    async def async_added_to_hass(self) -> None:
-        await super().async_added_to_hass()
+    async def _async_restore(self) -> None:
         last_state = await self.async_get_last_state()
         if last_state is not None:
             self.coordinator.cooking_auto_boost_enabled = last_state.state == "on"

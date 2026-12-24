@@ -168,7 +168,17 @@ async def test_cooking_detected_skips_poll_rewrites_and_volatile_attributes(
     await hass.async_block_till_done()
     assert hass.states.get(entity_id).state == "off"  # not "unavailable"
 
+    # The signal also announces every move of the score: 1,250 rows a day, 20 of
+    # them real. Only a detection that starts or ends is worth one.
     freezer.tick(timedelta(seconds=30))
     async_dispatcher_send(hass, SIGNAL_COOKING_UPDATE.format(entry.entry_id))
     await hass.async_block_till_done()
-    assert hass.states.get(entity_id).last_reported > reported
+    assert hass.states.get(entity_id).last_reported == reported
+
+    with patch.object(type(coordinator), "cooking_active", True):
+        async_dispatcher_send(hass, SIGNAL_COOKING_UPDATE.format(entry.entry_id))
+        await hass.async_block_till_done()
+        assert hass.states.get(entity_id).state == "on"
+    async_dispatcher_send(hass, SIGNAL_COOKING_UPDATE.format(entry.entry_id))
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).state == "off"

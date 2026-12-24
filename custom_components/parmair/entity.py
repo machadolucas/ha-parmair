@@ -12,6 +12,7 @@ from collections.abc import Awaitable
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, SIGNAL_COOKING_UPDATE
@@ -77,6 +78,27 @@ class ParmairEntity(CoordinatorEntity[ParmairCoordinator]):
         await self._async_guard_write(self.coordinator.async_write_sequence(pairs))
 
 
+class ParmairLocalEntity(ParmairEntity, RestoreEntity):
+    """Base for a setting that lives in Home Assistant and not in the unit.
+
+    A subclass puts its last value back in :meth:`_async_restore`.
+    """
+
+    _requires_register = False
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        await self._async_restore()
+
+    async def _async_restore(self) -> None:
+        raise NotImplementedError
+
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Nothing depends on the entity_id; without this Core would re-add the entity."""
+        super().async_entity_id_changed(old_entity_id)
+
+
 class ParmairCookingEntity(ParmairEntity):
     """Base for the dispatcher-driven cooking-detection entities.
 
@@ -110,6 +132,11 @@ class ParmairCookingEntity(ParmairEntity):
                 self._handle_cooking_update,
             )
         )
+
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Nothing depends on the entity_id; without this Core would re-add the entity."""
+        super().async_entity_id_changed(old_entity_id)
 
     @callback
     def _handle_coordinator_update(self) -> None:

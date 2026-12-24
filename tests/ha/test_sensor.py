@@ -21,6 +21,7 @@ from custom_components.parmair.const import (
     DOMAIN,
     SIGNAL_COOKING_UPDATE,
 )
+from custom_components.parmair.sensor import ParmairCookingScoreSensor
 
 
 def _entity_id(hass: HomeAssistant, entry: MockConfigEntry, key: str) -> str | None:
@@ -126,6 +127,22 @@ async def test_enabled_diagnostic_entities_have_a_state(
     assert _state(hass, entry, "post_heater_output") == "0.0"
 
 
+async def test_co2_noise_does_not_change_the_state(
+    hass: HomeAssistant, async_setup_integration, rexo120_bank: dict[int, int]
+) -> None:
+    """The raw value jitters by a few ppm in every poll: 6,700 rows a day of nothing."""
+    entry, fake_client = await async_setup_integration(rexo120_bank)
+    coordinator = entry.runtime_data
+    shown = []
+    for raw in (973, 966, 978, 960, 969, 979, 988, 985, 970, 969):
+        fake_client.bank[1031] = raw
+        await coordinator.async_refresh()
+        shown.append(_state(hass, entry, "co2"))
+
+    # 969 stays until the value is 10 ppm away from what is shown.
+    assert shown == ["489"] * 5 + ["499"] * 4 + ["489"]
+
+
 async def test_co2_offset_defaults_to_zero_when_option_absent(
     hass: HomeAssistant, rexo120_bank: dict[int, int], rexo120_capabilities_dict: dict[str, Any]
 ) -> None:
@@ -212,6 +229,14 @@ async def test_cooking_score_ignores_polls_and_survives_modbus_outage(
     await coordinator.async_refresh()
     await hass.async_block_till_done()
     assert hass.states.get(entity_id).state != "unavailable"
+
+    # It carries the detector's live details, which nothing records.
+    assert {"onset_score", "threshold", "sensors"} <= set(before.attributes)
+    assert ParmairCookingScoreSensor._unrecorded_attributes >= {
+        "onset_score",
+        "threshold",
+        "sensors",
+    }
 
     # The dispatcher signal is still what refreshes it.
     freezer.tick(timedelta(seconds=30))

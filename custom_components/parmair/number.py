@@ -36,7 +36,7 @@ from .const import (
     DEFAULT_SUMMER_AUTO_ON_TEMP_C,
 )
 from .coordinator import ParmairConfigEntry, ParmairCoordinator
-from .entity import ParmairEntity
+from .entity import ParmairEntity, ParmairLocalEntity
 from .registers import REGISTER_MAPS
 
 
@@ -337,11 +337,10 @@ class ParmairNumber(ParmairEntity, NumberEntity):
         await self._async_write(self._key, value - self.entity_description.display_offset)
 
 
-class ParmairSummerAutoNumber(ParmairEntity, RestoreNumber):
+class ParmairSummerAutoNumber(ParmairLocalEntity, RestoreNumber):
     """Local threshold/dwell number driving ``coordinator.summer_auto_params``."""
 
     entity_description: ParmairSummerAutoNumberDescription
-    _requires_register = False
 
     def __init__(
         self, coordinator: ParmairCoordinator, description: ParmairSummerAutoNumberDescription
@@ -361,8 +360,7 @@ class ParmairSummerAutoNumber(ParmairEntity, RestoreNumber):
         )
         self.async_write_ha_state()
 
-    async def async_added_to_hass(self) -> None:
-        await super().async_added_to_hass()
+    async def _async_restore(self) -> None:
         last_data = await self.async_get_last_number_data()
         value = (
             last_data.native_value
@@ -375,7 +373,7 @@ class ParmairSummerAutoNumber(ParmairEntity, RestoreNumber):
         )
 
 
-class ParmairCookingNumber(ParmairEntity, RestoreNumber):
+class ParmairCookingNumber(ParmairLocalEntity, RestoreNumber):
     """Local cooking-detection tuning number.
 
     Drives either ``coordinator.cooking_params`` (via the description's
@@ -385,7 +383,6 @@ class ParmairCookingNumber(ParmairEntity, RestoreNumber):
     """
 
     entity_description: ParmairCookingNumberDescription
-    _requires_register = False
 
     def __init__(
         self, coordinator: ParmairCoordinator, description: ParmairCookingNumberDescription
@@ -412,8 +409,7 @@ class ParmairCookingNumber(ParmairEntity, RestoreNumber):
         self._apply(value)
         self.async_write_ha_state()
 
-    async def async_added_to_hass(self) -> None:
-        await super().async_added_to_hass()
+    async def _async_restore(self) -> None:
         last_data = await self.async_get_last_number_data()
         value = (
             last_data.native_value

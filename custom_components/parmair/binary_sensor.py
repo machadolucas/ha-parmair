@@ -19,10 +19,9 @@ from homeassistant.components.binary_sensor import (
     BinarySensorEntity,
     BinarySensorEntityDescription,
 )
-from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant
+from homeassistant.const import STATE_ON, EntityCategory
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.util import dt as dt_util
 
 from .coordinator import ParmairConfigEntry, ParmairCoordinator
 from .entity import ParmairCookingEntity, ParmairEntity
@@ -128,15 +127,15 @@ class ParmairCookingDetectedBinarySensor(ParmairCookingEntity, BinarySensorEntit
     """Whether the adaptive multi-sensor cooking detector currently holds a detection.
 
     Purely dispatcher-driven (see ``coordinator.async_setup_cooking``/
-    ``_handle_cooking_result``); availability and update semantics come from
-    :class:`~.entity.ParmairCookingEntity`.
+    ``_handle_cooking_result``); availability comes from
+    :class:`~.entity.ParmairCookingEntity`. It writes only when a detection
+    starts or ends, so its attributes show what the detector saw at that moment.
+    The live ones are on the score sensor.
     """
 
     _attr_device_class = BinarySensorDeviceClass.RUNNING
-    # ``score`` and the per-sensor dict change on nearly every kitchen-sensor
-    # event; recording them would write a fresh attributes row per event (the
-    # score has its own recorded sensor anyway). ``threshold`` only moves with
-    # the sensitivity setting, so it stays in history as context.
+    # The score has its own recorded sensor. ``threshold`` only moves with the
+    # sensitivity setting, so it stays in history as context.
     _unrecorded_attributes = frozenset({"score", "onset_score", "sensors"})
 
     def __init__(self, coordinator: ParmairCoordinator) -> None:
@@ -148,16 +147,16 @@ class ParmairCookingDetectedBinarySensor(ParmairCookingEntity, BinarySensorEntit
 
     @property
     def extra_state_attributes(self) -> dict[str, object]:
-        params = self.coordinator.cooking_params
-        threshold = 5.0 / params.sensitivity if params.sensitivity else 0.0
-        detector = self.coordinator.cooking_detector
-        sensors = detector.diagnostics(dt_util.utcnow()) if detector is not None else {}
         return {
             "score": round(self.coordinator.cooking_score, 2),
-            "onset_score": round(detector.onset_score, 2) if detector is not None else 0.0,
-            "threshold": round(threshold, 2),
-            "sensors": sensors,
+            **self.coordinator.cooking_details(),
         }
+
+    @callback
+    def _handle_cooking_update(self) -> None:
+        shown = self.hass.states.get(self.entity_id)
+        if shown is None or (shown.state == STATE_ON) != self.is_on:
+            super()._handle_cooking_update()
 
 
 async def async_setup_entry(

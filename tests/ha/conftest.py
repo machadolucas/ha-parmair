@@ -9,6 +9,7 @@ gaps/capability-gating actually lay out in practice.
 
 from __future__ import annotations
 
+import time
 from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -211,6 +212,9 @@ class FakeModbusClient:
     observes them, just like the real controller — including the other
     registers the unit updates in response (see :meth:`_apply_side_effects`).
     ``fail_writes`` makes every write raise, as a dropped link would.
+    ``lag`` is how many seconds the unit takes to apply a write: until then a
+    read still answers with the old values, as the real one sometimes does for
+    a bit over a second.
 
     ``close`` clears ``connected`` here purely so the double stays
     self-consistent; the real client leaves the shared link alone (it only
@@ -224,6 +228,8 @@ class FakeModbusClient:
         self.fail_all = False
         self.fail_connect = False
         self.fail_writes = False
+        self.lag = 0.0
+        self._unapplied: list[tuple[float, int, int]] = []
         self.connect_calls = 0
         self.read_calls = 0
         self.close_calls = 0
@@ -250,12 +256,21 @@ class FakeModbusClient:
         self.read_log.append((address, count))
         if self.fail_all or address in self.fail_reads_at:
             raise ParmairConnectionError(f"simulated read failure at block {address}")
+        while self._unapplied and self._unapplied[0][0] <= time.monotonic():
+            _due, written, value = self._unapplied.pop(0)
+            self._apply(written, value)
         return [self.bank.get(a, 0) for a in range(address, address + count)]
 
     async def write_register(self, address: int, value: int) -> None:
         if self.fail_writes:
             raise ParmairConnectionError(f"simulated write failure at {address}")
         self.writes.append((address, value))
+        if self.lag:
+            self._unapplied.append((time.monotonic() + self.lag, address, value))
+        else:
+            self._apply(address, value)
+
+    def _apply(self, address: int, value: int) -> None:
         self.bank[address] = value
         self._apply_side_effects(address, value)
 
