@@ -34,6 +34,7 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.typing import StateType
 
 from .const import (
     ALARM_STATE_NAMES,
@@ -77,7 +78,7 @@ class ParmairSensorDescription(SensorEntityDescription):
 
     # Full override for values not derived from a single register (the two
     # composed filter-date sensors). Receives the coordinator directly.
-    value_fn: Callable[[ParmairCoordinator], object] | None = None
+    value_fn: Callable[[ParmairCoordinator], StateType | dt.date] | None = None
     # Raw values below zero (device convention for "inactive") read as 0.
     clamp_negative_to_zero: bool = False
     # Maps a decoded int onto its ``strings.json`` enum state string.
@@ -377,7 +378,7 @@ class ParmairSensor(ParmairEntity, SensorEntity):
         self._requires_register = description.requires_register
 
     @property
-    def native_value(self) -> object:
+    def native_value(self) -> StateType | dt.date:
         if self.entity_description.value_fn is not None:
             return self.entity_description.value_fn(self.coordinator)
 

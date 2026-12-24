@@ -17,7 +17,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-import voluptuous as vol
+import probatio as vol
 from homeassistant.components.modbus import async_get_temporary_unit
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
 from homeassistant.const import CONF_HOST, CONF_NAME, CONF_PORT
@@ -113,7 +113,7 @@ async def async_probe_device(unit: ModbusUnit) -> ProbeResult:
                 offset = MAP_V1_87.address(definition) - block.address
                 static_values[key] = decode(raw[offset], definition)
 
-        probe_values: dict[str, int | None] = {}
+        probe_values: dict[str, float | int | None] = {}
         for block in build_read_plan(MAP_V1_87, _PROBE_KEYS):
             raw = await client.read_block(block.address, block.count)
             for key in block.keys:

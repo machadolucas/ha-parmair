@@ -46,18 +46,16 @@ async def test_setup_creates_coordinator_and_registers_device(
     assert device.hw_version == "2.72"
 
 
-async def test_setup_uses_from_info_registration_when_available(
+async def test_setup_registers_the_device_before_its_entities(
     hass: HomeAssistant, async_setup_integration, rexo120_bank: dict[int, int]
 ) -> None:
-    """HA 2026.11+ path: DeviceInfo is a dataclass, passed whole, not unpacked."""
+    """DeviceInfo is a dataclass: passed whole, not unpacked."""
     calls: list[dict] = []
 
     def fake_from_info(self, *, config_entry_id, device_info):
         calls.append({"config_entry_id": config_entry_id, "device_info": device_info})
 
-    with patch.object(
-        dr.DeviceRegistry, "async_get_or_create_from_info", fake_from_info, create=True
-    ):
+    with patch.object(dr.DeviceRegistry, "async_get_or_create_from_info", fake_from_info):
         entry, _ = await async_setup_integration(rexo120_bank)
 
     assert entry.state is ConfigEntryState.LOADED

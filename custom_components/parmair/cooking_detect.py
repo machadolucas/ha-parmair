@@ -393,7 +393,7 @@ class CookingDetector:
             self._warmup_reset(st, now, x)
             return
 
-        dt = _clamp((now - st.last_t).total_seconds(), DT_MIN, DT_MAX)
+        dt = _clamp((now - (st.last_t or now)).total_seconds(), DT_MIN, DT_MAX)
         r = x - st.mu
         sigma = max(st.dev, st.sigma_floor, _EPS)
         z = max(0.0, r) / sigma

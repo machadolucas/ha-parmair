@@ -114,7 +114,7 @@ class Capabilities:
 
 def parse_capabilities(
     static_values: Mapping[str, float | int | None],
-    probe_values: Mapping[str, int | None],
+    probe_values: Mapping[str, float | int | None],
 ) -> Capabilities:
     """Build :class:`Capabilities` from decoded static registers + a sensor probe.
 
@@ -126,7 +126,14 @@ def parse_capabilities(
     ``None`` means :func:`registers.decode` mapped the -1 absent sentinel,
     i.e. that sensor isn't fitted.
     """
-    m10_sensor_type = int(static_values["m10_sensor_type"])
+
+    def required(key: str) -> float | int:
+        value = static_values[key]
+        if value is None:
+            raise TypeError(f"the unit reports no {key}")
+        return value
+
+    m10_sensor_type = int(required("m10_sensor_type"))
     has_co2 = m10_sensor_type == M10_SENSOR_CO2 or probe_values["co2"] is not None
     has_wet_room_humidity = (
         m10_sensor_type == M10_SENSOR_HUMIDITY or probe_values["wet_room_humidity"] is not None
@@ -134,14 +141,14 @@ def parse_capabilities(
     has_main_humidity = probe_values["humidity"] is not None
 
     return Capabilities(
-        machine_type=int(static_values["machine_type"]),
-        heater_type=int(static_values["heater_type"]),
-        recovery_type=int(static_values["recovery_type"]),
+        machine_type=int(required("machine_type")),
+        heater_type=int(required("heater_type")),
+        recovery_type=int(required("recovery_type")),
         m10_sensor_type=m10_sensor_type,
-        m12_usage=int(static_values["m12_usage"]),
-        m11_potentiometer_priority=int(static_values["m11_potentiometer_priority"]),
-        sw_version=f"{float(static_values['software_version']):.2f}",
-        fw_version=f"{float(static_values['firmware_version']):.2f}",
+        m12_usage=int(required("m12_usage")),
+        m11_potentiometer_priority=int(required("m11_potentiometer_priority")),
+        sw_version=f"{float(required('software_version')):.2f}",
+        fw_version=f"{float(required('firmware_version')):.2f}",
         has_co2=has_co2,
         has_wet_room_humidity=has_wet_room_humidity,
         has_main_humidity=has_main_humidity,

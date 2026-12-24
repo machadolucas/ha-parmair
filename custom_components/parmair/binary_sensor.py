@@ -111,7 +111,8 @@ class ParmairBinarySensor(ParmairEntity, BinarySensorEntity):
         """Override: reads ``register_key``, which may differ from ``key``."""
         if self.coordinator.data is None:
             return None
-        return self.coordinator.data.get(self.entity_description.register_key)
+        description = self.entity_description
+        return self.coordinator.data.get(description.register_key or description.key)
 
     @property
     def is_on(self) -> bool | None:

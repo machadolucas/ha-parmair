@@ -404,7 +404,7 @@ class ParmairCookingNumber(ParmairEntity, RestoreNumber):
             self.coordinator.cooking_params = replace(
                 self.coordinator.cooking_params, **{description.params_field: value}
             )
-        else:
+        elif description.attr_field is not None:
             setattr(self.coordinator, description.attr_field, value)
 
     async def async_set_native_value(self, value: float) -> None:

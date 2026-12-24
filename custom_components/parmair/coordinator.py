@@ -36,6 +36,7 @@ import logging
 import math
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
@@ -160,6 +161,8 @@ def async_delete_issues(hass: HomeAssistant, entry_id: str) -> None:
 
 class ParmairCoordinator(DataUpdateCoordinator[ParmairData]):
     """Polls one Parmair MAC unit and serializes writes back to it."""
+
+    config_entry: ConfigEntry
 
     def __init__(
         self,
@@ -522,7 +525,7 @@ class ParmairCoordinator(DataUpdateCoordinator[ParmairData]):
         return value
 
     @staticmethod
-    def _as_float(value: object) -> float | None:
+    def _as_float(value: Any) -> float | None:
         """``value`` as a finite float, else None (nan/inf count as unavailable)."""
         if value is None:
             return None

@@ -334,3 +334,17 @@ def async_setup_integration(hass, mock_config_entry: MockConfigEntry):
         return mock_config_entry, fake_client
 
     return _setup
+
+
+@pytest.fixture(autouse=True)
+def no_deprecated_core_use(caplog):
+    """Core announces what it will remove only in the log. Here that fails the test."""
+    yield
+    announced = [
+        message
+        for phase in ("setup", "call")
+        for record in caplog.get_records(phase)
+        if DOMAIN in (message := record.getMessage())
+        and ("will stop working" in message or "deprecated" in message)
+    ]
+    assert not announced, announced

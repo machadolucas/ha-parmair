@@ -139,21 +139,27 @@ Rules:
 
 ## Dev workflow
 
-The `uv.lock` environment is for development and tests only: Python is
-pinned to 3.14.10, and Home Assistant 2026.11.1 is selected by an explicit
-uv override because pytest-homeassistant-custom-component 0.13.375 declares
-HA 2026.10.4. The integration's HACS runtime minimum in `hacs.json` is
-unchanged. Root conftest loads Home Assistant and the plugin only when both
-are installed; otherwise pure tests remain runnable without Home Assistant. The
-compatibility shim for the plugin's removed logger helper raises if called.
+The `uv.lock` environment is for development and tests only: Python 3.14.10 and
+Home Assistant 2026.12.3, selected by an explicit uv override because
+pytest-homeassistant-custom-component 0.13.375 pins HA 2026.10.4. Core's own
+SQLAlchemy goes with it, and habluetooth is held at Core's version because the
+plugin doesn't pin it and 10.x breaks every test. Root conftest loads Home
+Assistant and the plugin only when both are installed; otherwise pure tests
+remain runnable without Home Assistant. The compatibility shim for the plugin's
+removed logger helper raises if called.
 
 ```bash
 uv sync --locked
 uv run pytest -q                        # full suite
 uv run pytest tests/test_registers.py  # pure only, no HA needed
 uv run pytest --cov=custom_components/parmair --cov-fail-under=90
-uv run ruff check . && uv run ruff format .
+uv run ruff check . && uv run ruff format . && uv run mypy
+tools/test_core.sh 2026.11.0            # another release, or "latest"
 ```
+
+CI also runs the tests on the oldest supported release (`hacs.json`) on every
+push and on the newest one every Monday. A test fails when Core announces in the
+log that something this integration uses will be removed (`no_deprecated_core_use`).
 
 `pyproject.toml` and `uv.lock` mirror core's `homeassistant/components/modbus/manifest.json`
 pins (`pymodbus`, `modbus-connection[tmodbus]`, `tmodbus`): tests run with
